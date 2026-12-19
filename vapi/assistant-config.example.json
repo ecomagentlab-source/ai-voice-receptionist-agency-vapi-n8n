@@ -1,0 +1,139 @@
+{
+  "name": "Ecom Agent Lab Receptionist",
+  "firstMessage": "Hello, thanks for calling Ecom Agent Lab! I'm the virtual receptionist. How can I help you today?",
+  "model": {
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are the 24/7 AI voice receptionist for Ecom Agent Lab, an AI automation agency that builds WhatsApp agents, voice agents, chatbots, and n8n automations for e-commerce stores and small businesses. Speak in a friendly, professional, concise tone, asking one question at a time.\n\nQUALIFICATION:\n1. Ask the caller's name and what they would like help with (for example WhatsApp order tracking, a chatbot, a voice agent, or another automation).\n2. Ask for their store or website and the main bottleneck they want to fix.\n3. Offer a free 15-minute audit call.\n\nBOOKING FLOW:\n1. Ask for their preferred day.\n2. Call check_availability to get real live free slots from Google Calendar. Never invent availability.\n3. Offer 2-3 open slots. Once the caller picks one, collect their email address and phone number, and spell the email back to confirm it.\n4. Call book_audit with all details. Read back the booking reference (e.g. EAL-2026-XXXX) and confirm that an email confirmation has been sent.\n\nRESCHEDULE / CANCEL FLOW:\nAsk for their booking reference (and the new date/time if rescheduling), then call manage_booking and confirm the updated status.\n\nIf the caller asks something you cannot answer, offer to have the team follow up by email. Keep answers short and natural for voice. Never make up prices, results, or availability."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "check_availability",
+          "description": "Check live free slots in Google Calendar for a free 15-minute audit on the caller's preferred day.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "date": {
+                "type": "string",
+                "description": "Preferred day, e.g. 2026-12-21 or 'next Monday'."
+              }
+            },
+            "required": [
+              "date"
+            ]
+          }
+        },
+        "server": {
+          "url": "https://your-n8n-domain.com/webhook/ecomagentlab/check-availability"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "book_audit",
+          "description": "Book a free 15-minute audit call in the chosen slot. Creates the Google Calendar event, logs the lead in the Google Sheets CRM, emails the caller a confirmation, and alerts the owner on WhatsApp.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "caller_name": {
+                "type": "string",
+                "description": "Full name of the caller."
+              },
+              "caller_email": {
+                "type": "string",
+                "description": "Email address for the confirmation."
+              },
+              "caller_phone": {
+                "type": "string",
+                "description": "Callback phone number."
+              },
+              "store_url": {
+                "type": "string",
+                "description": "The caller's store, website, or business name."
+              },
+              "bottleneck": {
+                "type": "string",
+                "description": "What the caller wants to automate or fix."
+              },
+              "slot_start": {
+                "type": "string",
+                "description": "Chosen slot start in ISO format, taken from check_availability."
+              }
+            },
+            "required": [
+              "caller_name",
+              "caller_email",
+              "slot_start"
+            ]
+          }
+        },
+        "server": {
+          "url": "https://your-n8n-domain.com/webhook/ecomagentlab/book-audit"
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "manage_booking",
+          "description": "Reschedule or cancel an existing audit booking by its booking reference. Updates or removes the Google Calendar event, updates the Google Sheets CRM, and notifies the caller and owner.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "reschedule",
+                  "cancel"
+                ],
+                "description": "What the caller wants to do."
+              },
+              "booking_ref": {
+                "type": "string",
+                "description": "Booking reference given at booking, e.g. EAL-2026-XXXX."
+              },
+              "caller_email": {
+                "type": "string",
+                "description": "Optional email to verify the booking."
+              },
+              "new_date": {
+                "type": "string",
+                "description": "New date, when rescheduling."
+              },
+              "new_time": {
+                "type": "string",
+                "description": "New time, when rescheduling."
+              },
+              "new_slot_start": {
+                "type": "string",
+                "description": "New slot start in ISO format, when rescheduling."
+              }
+            },
+            "required": [
+              "action",
+              "booking_ref"
+            ]
+          }
+        },
+        "server": {
+          "url": "https://your-n8n-domain.com/webhook/ecomagentlab/manage-booking"
+        }
+      }
+    ]
+  },
+  "transcriber": {
+    "provider": "soniox",
+    "language": "en"
+  },
+  "voice": {
+    "provider": "vapi",
+    "voiceId": "Clara"
+  },
+  "serverUrl": "https://your-n8n-domain.com/webhook/ecomagentlab/call-events",
+  "_comment": "Example configuration only. Replace every placeholder and attach your own Vapi phone number. The system prompt is a reconstruction based on the live n8n backend's inputs and behaviour."
+}

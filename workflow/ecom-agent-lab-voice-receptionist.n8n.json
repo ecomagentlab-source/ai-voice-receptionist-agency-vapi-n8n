@@ -1,0 +1,2011 @@
+{
+  "name": "Ecom Agent Lab – AI Voice Receptionist Backend",
+  "nodes": [
+    {
+      "id": "878fa87e-0fae-4397-a2cf-5dab2e9434c7",
+      "name": "Webhook Check Availability",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ecomagentlab/check-availability",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "ae7040b9-9511-4ac0-a5d9-f1702204d248",
+      "name": "Check Availability Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const ZONE = 'Europe/London';\nconst OPEN_HOUR = 9, CLOSE_HOUR = 18, STEP_MIN = 30, SLOT_MIN = 30;\n\nfunction parseInput(body) {\n  body = body || {};\n  const msg = body.message || {};\n  let tc = null;\n  if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) tc = msg.toolCalls[0];\n  else if (Array.isArray(msg.toolCallList) && msg.toolCallList.length) tc = msg.toolCallList[0];\n  else if (Array.isArray(body.toolCalls) && body.toolCalls.length) tc = body.toolCalls[0];\n  else if (Array.isArray(body.toolCallList) && body.toolCallList.length) tc = body.toolCallList[0];\n  let args = {}, toolCallId = null;\n  if (tc) {\n    toolCallId = tc.id || tc.toolCallId || null;\n    args = (tc.function && tc.function.arguments !== undefined) ? tc.function.arguments : (tc.arguments !== undefined ? tc.arguments : {});\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else if (body.toolCallId) {\n    toolCallId = body.toolCallId;\n    args = body.arguments || body;\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else {\n    args = (body.body && typeof body.body === 'object') ? body.body : body;\n  }\n  const norm = {};\n  for (const k of Object.keys(args || {})) norm[k.trim().toLowerCase().replace(/[\\s-]+/g, '_')] = args[k];\n  return { args: norm, toolCallId };\n}\nconst s = (v) => (v === undefined || v === null) ? '' : String(v).trim();\nconst pick = (a, ...keys) => { for (const k of keys) { if (s(a[k])) return s(a[k]); } return ''; };\n\nfunction isBusinessDay(dt) { return dt.weekday >= 1 && dt.weekday <= 5; }\nfunction nextBusinessDay(dt) { let d = dt.plus({ days: 1 }).startOf('day'); while (!isBusinessDay(d)) d = d.plus({ days: 1 }); return d; }\nfunction parseDate(str) {\n  const t = s(str);\n  if (!t) return null;\n  let d = DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd/M/yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd MMMM yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd LLLL yyyy', { zone: ZONE });\n  return d.isValid ? d.startOf('day') : null;\n}\nfunction parseTime(str) {\n  let t = s(str).toLowerCase().replace(/\\./g, '').replace(/\\s+/g, ' ');\n  if (!t) return null;\n  t = t.replace(/(\\d)\\s*(am|pm)$/, '$1 $2');\n  const fmts = ['HH:mm', 'H:mm', 'h:mm a', 'h a', 'ha', 'h:mma', 'HH:mm:ss'];\n  for (const f of fmts) { const d = DateTime.fromFormat(t, f); if (d.isValid) return { hour: d.hour, minute: d.minute }; }\n  if (/^\\d{1,2}$/.test(t)) { const h = parseInt(t, 10); if (h >= 0 && h <= 23) return { hour: h, minute: 0 }; }\n  if (/^noon|midday$/.test(t)) return { hour: 12, minute: 0 };\n  return null;\n}\nfunction parseSlot(str) {\n  const t = s(str).replace(' ', 'T');\n  if (!t) return null;\n  let d = /(Z|[+-]\\d{2}:?\\d{2})$/i.test(t) ? DateTime.fromISO(t, { setZone: true }).setZone(ZONE) : DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(s(str), 'd/M/yyyy HH:mm', { zone: ZONE });\n  return d.isValid ? d : null;\n}\nfunction combineDateTime(dateStr, timeStr, slotStr) {\n  if (dateStr && timeStr) {\n    const d = parseDate(dateStr), t = parseTime(timeStr);\n    if (d && t) return d.set({ hour: t.hour, minute: t.minute, second: 0, millisecond: 0 });\n    return null;\n  }\n  if (slotStr) return parseSlot(slotStr);\n  if (dateStr && /[T ]\\d{1,2}:\\d{2}/.test(dateStr)) return parseSlot(dateStr);\n  return null;\n}\nfunction spokenDay(dt) {\n  const today = DateTime.now().setZone(ZONE).startOf('day');\n  const diff = Math.round(dt.startOf('day').diff(today, 'days').days);\n  const base = dt.toFormat('cccc d LLLL');\n  if (diff === 0) return 'today, ' + base;\n  if (diff === 1) return 'tomorrow, ' + base;\n  return base;\n}\nfunction spokenTime(dt) { return dt.minute === 0 ? dt.toFormat('h a').toLowerCase() : dt.toFormat('h:mm a').toLowerCase(); }\nfunction joinSpoken(list) { if (list.length <= 1) return list.join(''); return list.slice(0, -1).join(', ') + ' or ' + list[list.length - 1]; }\nfunction spread(list, n) {\n  if (list.length <= n) return list.slice();\n  const out = [], step = (list.length - 1) / (n - 1);\n  for (let i = 0; i < n; i++) out.push(list[Math.round(i * step)]);\n  return [...new Set(out)];\n}\n\nconst CAL_BUSY = [];\nfunction loadCalendarBusy() {\n  for (const it of $input.all()) {\n    const ev = it.json || {};\n    if (!ev.id || ev.error || ev.status === 'cancelled' || ev.transparency === 'transparent') continue;\n    const st = ev.start || {}, en = ev.end || {};\n    let s0 = null, e0 = null;\n    if (st.dateTime) s0 = DateTime.fromISO(st.dateTime);\n    else if (st.date) s0 = DateTime.fromISO(st.date, { zone: ZONE });\n    if (en.dateTime) e0 = DateTime.fromISO(en.dateTime);\n    else if (en.date) e0 = DateTime.fromISO(en.date, { zone: ZONE });\n    if (!s0 || !s0.isValid) continue;\n    if (!e0 || !e0.isValid) e0 = s0.plus({ hours: 1 });\n    CAL_BUSY.push({ id: ev.id, a: s0.toMillis(), b: e0.toMillis() });\n  }\n}\nfunction isGoogleEventId(b) { return !!b && !!b.event_id && b.event_id !== b.booking_ref && !String(b.event_id).startsWith('EAL-'); }\n\nfunction loadStore() {\n  const sd = $getWorkflowStaticData('global');\n  if (!sd.store) sd.store = { version: 1, bookings: {}, log: [], sheet: null };\n  if (!sd.store.bookings) sd.store.bookings = {};\n  if (!sd.store.log) sd.store.log = [];\n  return sd.store;\n}\nfunction activeBookings(store) { return Object.values(store.bookings).filter(b => b.status !== 'cancelled'); }\nfunction isTaken(store, start, ignoreRef) {\n  const a1 = start.toMillis(), a2 = start.plus({ minutes: SLOT_MIN }).toMillis();\n  return activeBookings(store).some(b => {\n    if (ignoreRef && b.booking_ref === ignoreRef) return false;\n    const b1 = DateTime.fromISO(b.slot_start).toMillis(), b2 = DateTime.fromISO(b.slot_end).toMillis();\n    return a1 < b2 && b1 < a2;\n  }) || CAL_BUSY.some(ev => {\n    if (ignoreRef && store.bookings[ignoreRef] && store.bookings[ignoreRef].event_id === ev.id) return false;\n    return a1 < ev.b && ev.a < a2;\n  });\n}\nfunction freeSlotsOn(store, day, notBefore) {\n  const out = [];\n  if (!isBusinessDay(day)) return out;\n  for (let m = OPEN_HOUR * 60; m + SLOT_MIN <= CLOSE_HOUR * 60; m += STEP_MIN) {\n    const st = day.set({ hour: Math.floor(m / 60), minute: m % 60, second: 0, millisecond: 0 });\n    if (notBefore && st < notBefore) continue;\n    if (!isTaken(store, st)) out.push(st);\n  }\n  return out;\n}\nfunction nextFreeSlot(store, from) {\n  let day = from.startOf('day');\n  for (let i = 0; i < 21; i++) {\n    const f = freeSlotsOn(store, day, from.plus({ minutes: 30 }));\n    if (f.length) return f[0];\n    day = day.plus({ days: 1 });\n  }\n  return null;\n}\nfunction newRef(store) {\n  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';\n  for (let i = 0; i < 50; i++) {\n    let r = '';\n    for (let j = 0; j < 4; j++) r += chars[Math.floor(Math.random() * chars.length)];\n    const ref = 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + r;\n    if (!store.bookings[ref]) return ref;\n  }\n  return 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + Date.now().toString(36).slice(-4).toUpperCase();\n}\nfunction spokenRef(ref) { return ref.split('').filter(c => c !== '-').join(' '); }\nfunction logEvent(store, ev) { store.log.push(Object.assign({ at: DateTime.now().setZone(ZONE).toISO() }, ev)); if (store.log.length > 500) store.log = store.log.slice(-500); }\nfunction respond(toolCallId, result) {\n  if (toolCallId) return { results: [{ toolCallId, result: JSON.stringify(result) }] };\n  return result;\n}\n\nconst { args, toolCallId } = parseInput($('Webhook Check Availability').first().json.body);\nconst store = loadStore();\nloadCalendarBusy();\nconst now = DateTime.now().setZone(ZONE);\nconst dateIn = pick(args, 'date', 'preferred_date', 'day');\n\nlet day = parseDate(dateIn);\nlet note = '';\nif (dateIn && !day) note = \"I couldn't read that date, so \";\nif (!day || day < now.startOf('day')) {\n  if (day && day < now.startOf('day')) note = 'That date has already passed, so ';\n  day = (isBusinessDay(now) && freeSlotsOn(store, now.startOf('day'), now.plus({ minutes: 60 })).length) ? now.startOf('day') : nextBusinessDay(now);\n}\nif (!isBusinessDay(day)) { const wd = day; day = nextBusinessDay(day.minus({ days: 1 })); note += wd.toFormat('cccc') + ' is a weekend, so '; }\n\nconst slots = freeSlotsOn(store, day, now.plus({ minutes: 60 }));\nlet altDay = null, altSlots = [];\nif (!slots.length) {\n  altDay = day;\n  for (let i = 0; i < 14; i++) { altDay = nextBusinessDay(altDay); altSlots = freeSlotsOn(store, altDay, now.plus({ minutes: 60 })); if (altSlots.length) break; }\n}\nconst show = spread(slots, 5);\nconst fmt = (x) => ({ start: x.toISO(), date: x.toFormat('yyyy-MM-dd'), time: x.toFormat('HH:mm'), label: spokenDay(x) + ' at ' + spokenTime(x) + ' UK time' });\nlet spoken;\nif (slots.length) {\n  spoken = note + 'For ' + spokenDay(day) + ', I have ' + joinSpoken(show.map(spokenTime)) + ' UK time available for your free 15-minute audit call. Which time suits you best?';\n} else if (altSlots.length) {\n  spoken = note + 'Sorry, there are no free slots on ' + spokenDay(day) + '. The next availability is ' + spokenDay(altDay) + ' at ' + joinSpoken(spread(altSlots, 3).map(spokenTime)) + ' UK time. Would any of those work?';\n} else {\n  spoken = 'Sorry, I cannot see any free slots in the next two weeks. Let me take your details and have Majid get back to you by email.';\n}\nreturn [{ json: respond(toolCallId, {\n  ok: true,\n  status: slots.length ? 'available' : (altSlots.length ? 'fully_booked_alternative_offered' : 'no_availability'),\n  timezone: ZONE,\n  calendar_backend: 'Google Calendar (primary)',\n  date: day.toFormat('yyyy-MM-dd'),\n  date_spoken: spokenDay(day),\n  suggested_slots: show.map(fmt),\n  available_slots: slots.map(x => ({ start: x.toISO(), time: x.toFormat('HH:mm') })),\n  alternative_date: altDay && altSlots.length ? altDay.toFormat('yyyy-MM-dd') : null,\n  alternative_slots: spread(altSlots, 5).map(fmt),\n  spoken,\n}) }];\n"
+      }
+    },
+    {
+      "id": "f4071259-5839-4f9c-a42b-eb652415bfd8",
+      "name": "Respond Availability",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "b039b0f9-5080-4760-af7f-6c513f8554b8",
+      "name": "Webhook Book Audit",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ecomagentlab/book-audit",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "905b23fb-6ef9-4789-8551-ab791cf2b6b5",
+      "name": "Prepare Booking",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        400
+      ],
+      "parameters": {
+        "jsCode": "const ZONE = 'Europe/London';\nconst OPEN_HOUR = 9, CLOSE_HOUR = 18, STEP_MIN = 30, SLOT_MIN = 30;\n\nfunction parseInput(body) {\n  body = body || {};\n  const msg = body.message || {};\n  let tc = null;\n  if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) tc = msg.toolCalls[0];\n  else if (Array.isArray(msg.toolCallList) && msg.toolCallList.length) tc = msg.toolCallList[0];\n  else if (Array.isArray(body.toolCalls) && body.toolCalls.length) tc = body.toolCalls[0];\n  else if (Array.isArray(body.toolCallList) && body.toolCallList.length) tc = body.toolCallList[0];\n  let args = {}, toolCallId = null;\n  if (tc) {\n    toolCallId = tc.id || tc.toolCallId || null;\n    args = (tc.function && tc.function.arguments !== undefined) ? tc.function.arguments : (tc.arguments !== undefined ? tc.arguments : {});\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else if (body.toolCallId) {\n    toolCallId = body.toolCallId;\n    args = body.arguments || body;\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else {\n    args = (body.body && typeof body.body === 'object') ? body.body : body;\n  }\n  const norm = {};\n  for (const k of Object.keys(args || {})) norm[k.trim().toLowerCase().replace(/[\\s-]+/g, '_')] = args[k];\n  return { args: norm, toolCallId };\n}\nconst s = (v) => (v === undefined || v === null) ? '' : String(v).trim();\nconst pick = (a, ...keys) => { for (const k of keys) { if (s(a[k])) return s(a[k]); } return ''; };\n\nfunction isBusinessDay(dt) { return dt.weekday >= 1 && dt.weekday <= 5; }\nfunction nextBusinessDay(dt) { let d = dt.plus({ days: 1 }).startOf('day'); while (!isBusinessDay(d)) d = d.plus({ days: 1 }); return d; }\nfunction parseDate(str) {\n  const t = s(str);\n  if (!t) return null;\n  let d = DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd/M/yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd MMMM yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd LLLL yyyy', { zone: ZONE });\n  return d.isValid ? d.startOf('day') : null;\n}\nfunction parseTime(str) {\n  let t = s(str).toLowerCase().replace(/\\./g, '').replace(/\\s+/g, ' ');\n  if (!t) return null;\n  t = t.replace(/(\\d)\\s*(am|pm)$/, '$1 $2');\n  const fmts = ['HH:mm', 'H:mm', 'h:mm a', 'h a', 'ha', 'h:mma', 'HH:mm:ss'];\n  for (const f of fmts) { const d = DateTime.fromFormat(t, f); if (d.isValid) return { hour: d.hour, minute: d.minute }; }\n  if (/^\\d{1,2}$/.test(t)) { const h = parseInt(t, 10); if (h >= 0 && h <= 23) return { hour: h, minute: 0 }; }\n  if (/^noon|midday$/.test(t)) return { hour: 12, minute: 0 };\n  return null;\n}\nfunction parseSlot(str) {\n  const t = s(str).replace(' ', 'T');\n  if (!t) return null;\n  let d = /(Z|[+-]\\d{2}:?\\d{2})$/i.test(t) ? DateTime.fromISO(t, { setZone: true }).setZone(ZONE) : DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(s(str), 'd/M/yyyy HH:mm', { zone: ZONE });\n  return d.isValid ? d : null;\n}\nfunction combineDateTime(dateStr, timeStr, slotStr) {\n  if (dateStr && timeStr) {\n    const d = parseDate(dateStr), t = parseTime(timeStr);\n    if (d && t) return d.set({ hour: t.hour, minute: t.minute, second: 0, millisecond: 0 });\n    return null;\n  }\n  if (slotStr) return parseSlot(slotStr);\n  if (dateStr && /[T ]\\d{1,2}:\\d{2}/.test(dateStr)) return parseSlot(dateStr);\n  return null;\n}\nfunction spokenDay(dt) {\n  const today = DateTime.now().setZone(ZONE).startOf('day');\n  const diff = Math.round(dt.startOf('day').diff(today, 'days').days);\n  const base = dt.toFormat('cccc d LLLL');\n  if (diff === 0) return 'today, ' + base;\n  if (diff === 1) return 'tomorrow, ' + base;\n  return base;\n}\nfunction spokenTime(dt) { return dt.minute === 0 ? dt.toFormat('h a').toLowerCase() : dt.toFormat('h:mm a').toLowerCase(); }\nfunction joinSpoken(list) { if (list.length <= 1) return list.join(''); return list.slice(0, -1).join(', ') + ' or ' + list[list.length - 1]; }\nfunction spread(list, n) {\n  if (list.length <= n) return list.slice();\n  const out = [], step = (list.length - 1) / (n - 1);\n  for (let i = 0; i < n; i++) out.push(list[Math.round(i * step)]);\n  return [...new Set(out)];\n}\n\nconst CAL_BUSY = [];\nfunction loadCalendarBusy() {\n  for (const it of $input.all()) {\n    const ev = it.json || {};\n    if (!ev.id || ev.error || ev.status === 'cancelled' || ev.transparency === 'transparent') continue;\n    const st = ev.start || {}, en = ev.end || {};\n    let s0 = null, e0 = null;\n    if (st.dateTime) s0 = DateTime.fromISO(st.dateTime);\n    else if (st.date) s0 = DateTime.fromISO(st.date, { zone: ZONE });\n    if (en.dateTime) e0 = DateTime.fromISO(en.dateTime);\n    else if (en.date) e0 = DateTime.fromISO(en.date, { zone: ZONE });\n    if (!s0 || !s0.isValid) continue;\n    if (!e0 || !e0.isValid) e0 = s0.plus({ hours: 1 });\n    CAL_BUSY.push({ id: ev.id, a: s0.toMillis(), b: e0.toMillis() });\n  }\n}\nfunction isGoogleEventId(b) { return !!b && !!b.event_id && b.event_id !== b.booking_ref && !String(b.event_id).startsWith('EAL-'); }\n\nfunction loadStore() {\n  const sd = $getWorkflowStaticData('global');\n  if (!sd.store) sd.store = { version: 1, bookings: {}, log: [], sheet: null };\n  if (!sd.store.bookings) sd.store.bookings = {};\n  if (!sd.store.log) sd.store.log = [];\n  return sd.store;\n}\nfunction activeBookings(store) { return Object.values(store.bookings).filter(b => b.status !== 'cancelled'); }\nfunction isTaken(store, start, ignoreRef) {\n  const a1 = start.toMillis(), a2 = start.plus({ minutes: SLOT_MIN }).toMillis();\n  return activeBookings(store).some(b => {\n    if (ignoreRef && b.booking_ref === ignoreRef) return false;\n    const b1 = DateTime.fromISO(b.slot_start).toMillis(), b2 = DateTime.fromISO(b.slot_end).toMillis();\n    return a1 < b2 && b1 < a2;\n  }) || CAL_BUSY.some(ev => {\n    if (ignoreRef && store.bookings[ignoreRef] && store.bookings[ignoreRef].event_id === ev.id) return false;\n    return a1 < ev.b && ev.a < a2;\n  });\n}\nfunction freeSlotsOn(store, day, notBefore) {\n  const out = [];\n  if (!isBusinessDay(day)) return out;\n  for (let m = OPEN_HOUR * 60; m + SLOT_MIN <= CLOSE_HOUR * 60; m += STEP_MIN) {\n    const st = day.set({ hour: Math.floor(m / 60), minute: m % 60, second: 0, millisecond: 0 });\n    if (notBefore && st < notBefore) continue;\n    if (!isTaken(store, st)) out.push(st);\n  }\n  return out;\n}\nfunction nextFreeSlot(store, from) {\n  let day = from.startOf('day');\n  for (let i = 0; i < 21; i++) {\n    const f = freeSlotsOn(store, day, from.plus({ minutes: 30 }));\n    if (f.length) return f[0];\n    day = day.plus({ days: 1 });\n  }\n  return null;\n}\nfunction newRef(store) {\n  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';\n  for (let i = 0; i < 50; i++) {\n    let r = '';\n    for (let j = 0; j < 4; j++) r += chars[Math.floor(Math.random() * chars.length)];\n    const ref = 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + r;\n    if (!store.bookings[ref]) return ref;\n  }\n  return 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + Date.now().toString(36).slice(-4).toUpperCase();\n}\nfunction spokenRef(ref) { return ref.split('').filter(c => c !== '-').join(' '); }\nfunction logEvent(store, ev) { store.log.push(Object.assign({ at: DateTime.now().setZone(ZONE).toISO() }, ev)); if (store.log.length > 500) store.log = store.log.slice(-500); }\nfunction respond(toolCallId, result) {\n  if (toolCallId) return { results: [{ toolCallId, result: JSON.stringify(result) }] };\n  return result;\n}\n\nconst { args, toolCallId } = parseInput($('Webhook Book Audit').first().json.body);\nconst store = loadStore();\nloadCalendarBusy();\nconst now = DateTime.now().setZone(ZONE);\nconst name = pick(args, 'caller_name', 'name', 'customer_name', 'full_name');\nconst phone = pick(args, 'caller_phone', 'phone', 'phone_number', 'callback_number');\nlet email = pick(args, 'caller_email', 'email', 'email_address').toLowerCase().replace(/\\s+/g, '').replace(/\\bat\\b/g, '@').replace(/\\bdot\\b/g, '.');\nconst storeUrl = pick(args, 'store_url', 'store', 'website', 'website_url', 'business_name', 'company', 'store_name');\nconst bottleneck = pick(args, 'bottleneck', 'what_to_automate', 'automation', 'goal', 'issue', 'problem', 'needs');\nconst dateIn = pick(args, 'date', 'preferred_date');\nconst timeIn = pick(args, 'time', 'preferred_time');\nconst slotIn = pick(args, 'slot_start', 'slot', 'start', 'datetime');\nconst out = (result) => [{ json: { response: respond(toolCallId, result), booked: false, send_email: false, send_wa: false, sheet_action: 'none' } }];\n\nconst missing = [];\nif (!name) missing.push('your name');\nif (!email && !phone) missing.push('your email address');\nif (!dateIn && !slotIn) missing.push('the day you would like');\nif (!timeIn && !slotIn) missing.push('the time you would like');\nif (missing.length) return out({ ok: false, status: 'missing_details', missing, spoken: 'Before I book that, could I take ' + joinSpoken(missing) + ', please?' });\nif (email && !/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(email)) return out({ ok: false, status: 'invalid_email', spoken: \"That email address doesn't sound quite right. Could you spell it for me?\" });\n\nconst start = combineDateTime(dateIn, timeIn, slotIn);\nif (!start) return out({ ok: false, status: 'invalid_slot', spoken: \"Sorry, I couldn't read that day and time. Which day and time would you like for the audit call?\" });\nif (start < now) return out({ ok: false, status: 'slot_in_past', spoken: 'That time has already passed. Would you like me to check the next available slots?' });\nconst inHours = isBusinessDay(start) && start.hour * 60 + start.minute >= OPEN_HOUR * 60 && start.hour * 60 + start.minute + SLOT_MIN <= CLOSE_HOUR * 60 && start.minute % STEP_MIN === 0;\nif (!inHours) {\n  const alt = nextFreeSlot(store, start.startOf('day'));\n  return out({ ok: false, status: 'outside_working_hours', spoken: 'Audit calls are booked Monday to Friday between 9 AM and 6 PM UK time, on the hour or half hour. ' + (alt ? 'The next available slot is ' + spokenDay(alt) + ' at ' + spokenTime(alt) + '. Would that suit you?' : '') });\n}\nif (isTaken(store, start)) {\n  const alts = spread(freeSlotsOn(store, start.startOf('day'), now.plus({ minutes: 30 })), 3);\n  return out({ ok: false, status: 'slot_taken', spoken: 'Sorry, ' + spokenTime(start) + ' on ' + spokenDay(start) + ' is not available. ' + (alts.length ? 'I still have ' + joinSpoken(alts.map(spokenTime)) + ' free that day.' : 'Would you like me to check another day?') });\n}\n\nconst end = start.plus({ minutes: SLOT_MIN });\nconst ref = newRef(store);\nconst b = {\n  booking_ref: ref, event_id: ref, status: 'booked', caller_name: name, caller_phone: phone, caller_email: email,\n  store_url: storeUrl, bottleneck, slot_start: start.toISO(), slot_end: end.toISO(),\n  slot_local: start.toFormat('yyyy-MM-dd HH:mm'), created_at: now.toISO(), updated_at: now.toISO(), calendar_backend: 'Google Calendar (primary)',\n};\nstore.bookings[ref] = b;\nlogEvent(store, { action: 'booked', booking_ref: ref, slot: b.slot_local });\n\nconst when = spokenDay(start) + ' at ' + spokenTime(start) + ' UK time';\nconst emailText = 'Hello ' + name + ',\\n\\nThank you for calling Ecom Agent Lab. Your free 15-minute audit call is confirmed.\\n\\n'\n  + 'Reference: ' + ref + '\\nDate: ' + start.toFormat('cccc d LLLL yyyy') + '\\nTime: ' + start.toFormat('HH:mm') + '-' + end.toFormat('HH:mm') + ' (UK time)\\n'\n  + (storeUrl ? 'Store / business: ' + storeUrl + '\\n' : '') + (bottleneck ? 'What you want to automate: ' + bottleneck + '\\n' : '')\n  + '\\nWhat you will get from the call:\\nOn this short 15-minute call we look at how your store handles orders, customer messages and leads today. You leave with a one-page plan of the 2-3 automations worth building first, such as WhatsApp order tracking, an AI voice agent, a support chatbot or lead qualification, and why they matter for your store.\\n\\n'\n  + 'Need to change or cancel? Just call us back and quote your reference.\\n\\nKind regards,\\nMajid\\nEcom Agent Lab\\nhttps://ecomagentlab.com';\nconst waText = '📞 New Ecom Agent Lab audit call booked (AI receptionist)\\n\\nRef: ' + ref + '\\nName: ' + name + '\\nStore: ' + (storeUrl || '-') + '\\nPhone: ' + (phone || '-') + '\\nEmail: ' + (email || '-')\n  + '\\nWants to automate: ' + (bottleneck || '-') + '\\nSlot: ' + start.toFormat('ccc d LLL yyyy, HH:mm') + '-' + end.toFormat('HH:mm') + ' UK';\n\nreturn [{ json: {\n  response: respond(toolCallId, {\n    ok: true, status: 'booked', booking_ref: ref, confirmed_date: start.toFormat('yyyy-MM-dd'), confirmed_time: start.toFormat('HH:mm'),\n    slot_start: start.toISO(), slot_end: end.toISO(), timezone: ZONE,\n    spoken: \"You're all booked in, \" + name.split(' ')[0] + \". Your free 15-minute audit call is confirmed for \" + when + \". Your reference is \" + spokenRef(ref) + \". \"\n      + (email ? \"I've sent a confirmation to your email. On the call you will leave with a one-page plan of the two or three automations worth building first. \" : '') + 'Is there anything else I can help you with?',\n  }),\n  booked: true, booking_ref: ref, send_email: !!email, send_wa: true,\n  cal_start: start.toISO(), cal_end: end.toISO(),\n  cal_summary: 'Ecom Agent Lab Free 15-Min Audit – ' + name + (storeUrl ? ' (' + storeUrl + ')' : ''),\n  cal_location: storeUrl || '',\n  cal_description: ['Booking ref: ' + ref, 'Name: ' + name, 'Store / business: ' + (storeUrl || '-'), 'Phone: ' + (phone || '-'), 'Email: ' + (email || '-'), 'Wants to automate: ' + (bottleneck || '-'), 'Slot: ' + start.toFormat('yyyy-MM-dd HH:mm') + '-' + end.toFormat('HH:mm') + ' UK', 'Booked by Ecom Agent Lab AI Voice Receptionist'].join('\\n'),\n  email_to: email, email_subject: 'Your free 15-min audit call is confirmed (' + ref + ') - Ecom Agent Lab', email_text: emailText,\n  wa_text: waText, sheet_action: 'append',\n  sheet_row: { logged_at: now.toFormat('yyyy-MM-dd HH:mm'), booking_ref: ref, status: 'booked', caller_name: name, caller_phone: phone, caller_email: email, store_url: storeUrl, bottleneck, slot_start: b.slot_local, slot_end: end.toFormat('yyyy-MM-dd HH:mm'), updated_at: now.toFormat('yyyy-MM-dd HH:mm') },\n} }];\n"
+      }
+    },
+    {
+      "id": "19ef7062-c44f-4e87-a2ae-1dd1e4ac1120",
+      "name": "Book: Send Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9ece1c27-add8-4504-b4a1-8690a291a7e2",
+              "leftValue": "={{ $json.send_email }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3b46a000-8a10-4897-9427-3bb53d08e449",
+      "name": "Book: Email Caller",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        680,
+        300
+      ],
+      "parameters": {
+        "fromEmail": "Ecom Agent Lab <you@yourdomain.com>",
+        "toEmail": "={{ $('Prepare Booking').first().json.email_to }}",
+        "subject": "={{ $('Prepare Booking').first().json.email_subject }}",
+        "emailFormat": "text",
+        "text": "={{ $('Prepare Booking').first().json.email_text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Hostinger SMTP — Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "c04aad41-2daa-4e22-a04d-0f683e3a5c5e",
+      "name": "Book: Send WhatsApp?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a84f13ed-e458-4bab-b681-f1349380e5bd",
+              "leftValue": "={{ $('Prepare Booking').first().json.send_wa }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "10ea83e3-1592-4bd9-b5dc-310133cc2fb4",
+      "name": "Book: WhatsApp Owner Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_EVOLUTION_API_URL/message/sendText/YOUR_INSTANCE",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ number: 'YOUR_WHATSAPP_NUMBER', text: $('Prepare Booking').first().json.wa_text }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Evolution PK - API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "9b8a8c21-23f7-4684-a48a-a5d0f98d0b16",
+      "name": "Book: Log to Sheet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1340,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "845cc9d4-0001-4a1c-b8c6-b742b7faf12b",
+              "leftValue": "={{ $('Prepare Booking').first().json.sheet_action }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              },
+              "rightValue": "none"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "87b26701-56fc-40ec-b49e-40807a0e0324",
+      "name": "Book: Sheet Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst j = $('Prepare Booking').first().json;\nconst store = $getWorkflowStaticData('global').store || {};\nconst sheet = store.sheet || null;\nconst bk = j.booking_ref && store.bookings ? store.bookings[j.booking_ref] : null;\nconst jj = Object.assign({}, j);\nif (bk && jj.sheet_row) jj.sheet_row = Object.assign({}, jj.sheet_row, { event_id: bk.event_id || '' });\nreturn [{ json: Object.assign({}, jj, { sheet_id: sheet ? sheet.id : '', sheet_title: sheet ? sheet.title : 'Audit Calls', need_create: !sheet && j.sheet_action === 'append' }) }];\n"
+      }
+    },
+    {
+      "id": "86059426-1c08-4043-a275-5591cfaa3532",
+      "name": "Book: Create Sheet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1780,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1e082877-165c-4318-927c-c946d5069225",
+              "leftValue": "={{ $json.need_create }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "62558cc1-0da4-4348-b876-545f80f7704b",
+      "name": "Book: Create Audit Calls Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2000,
+        180
+      ],
+      "parameters": {
+        "resource": "spreadsheet",
+        "operation": "create",
+        "title": "Ecom Agent Lab – Audit Calls (AI Voice Receptionist)",
+        "sheetsUi": {
+          "sheetValues": [
+            {
+              "title": "Audit Calls"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "977e78d1-1375-4328-a67e-120ff0332b7c",
+      "name": "Book: Save Sheet Id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        180
+      ],
+      "parameters": {
+        "jsCode": "\nconst r = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nif (!sd.store) sd.store = { version: 1, bookings: {}, log: [], sheet: null };\nconst j = $('Prepare Booking').first().json;\nif (!r.spreadsheetId) return [{ json: Object.assign({}, j, { sheet_id: '', sheet_title: 'Audit Calls' }) }];\nconst title = (r.sheets && r.sheets[0] && r.sheets[0].properties && r.sheets[0].properties.title) || 'Sheet1';\nsd.store.sheet = { id: r.spreadsheetId, title, url: r.spreadsheetUrl || ('https://docs.google.com/spreadsheets/d/' + r.spreadsheetId) };\nreturn [{ json: Object.assign({}, j, { sheet_id: r.spreadsheetId, sheet_title: title }) }];\n"
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "07cf03c3-53a4-47d6-b2e5-137b34f5fa39",
+      "name": "Book: Sheet Action?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2000,
+        380
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4d006b9b-b0ba-4f66-bbb4-615a0bc388fa",
+              "leftValue": "={{ $json.sheet_action }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "append"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c698e42b-0cf4-46d2-a6dd-1716120c7e51",
+      "name": "Book: Append Job Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2440,
+        300
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.sheet_id }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $json.sheet_title }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "bc14e610-73ea-40dc-9eb7-bd0a1afb4eed",
+      "name": "Book: Update Job Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2220,
+        460
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.sheet_id }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $json.sheet_title }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "booking_ref"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "4b885b4a-2dc3-45fe-a6a5-b4d272a57803",
+      "name": "Book: Build Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        400
+      ],
+      "parameters": {
+        "jsCode": "\nconst src = $('Prepare Booking').first().json;\nconst resp = JSON.parse(JSON.stringify(src.response));\nconst target = resp.results ? JSON.parse(resp.results[0].result) : resp;\nconst status = (nm) => { try { const x = $(nm).first().json; if (!x) return 'unknown'; if (x.error) return 'failed'; return null; } catch (e) { return 'not_run'; } };\nlet email = src.send_email ? 'unknown' : 'skipped';\nif (src.send_email) { const f = status('Book: Email Caller'); if (f) email = f; else { const x = $('Book: Email Caller').first().json; email = ((x.accepted && x.accepted.length) || x.messageId) ? 'sent' : 'unknown'; } }\nlet wa = 'skipped';\nif (src.send_wa) { const f = status('Book: WhatsApp Owner Alert'); if (f) wa = f; else { const x = $('Book: WhatsApp Owner Alert').first().json; wa = x.error ? 'failed' : 'sent'; } }\nlet sheetLog = 'skipped';\nif (src.sheet_action && src.sheet_action !== 'none') {\n  let ran = null; for (const nm of ['Book: Append Job Row', 'Book: Update Job Row']) { try { ran = $(nm).first().json; break; } catch (e) {} }\n  sheetLog = (ran === null || ran.error) ? 'failed' : 'logged';\n}\ntarget.notifications = { caller_email: email, owner_whatsapp: wa, job_log_sheet: sheetLog };\nconst st = $getWorkflowStaticData('global').store || {};\nif (st.sheet) target.job_log_sheet_url = st.sheet.url;\nif (src.booked && src.booking_ref && st.bookings && st.bookings[src.booking_ref]) {\n  const bk = st.bookings[src.booking_ref];\n  target.event_id = bk.event_id; target.calendar_backend = bk.calendar_backend;\n  target.google_calendar_event = bk.calendar_status || 'unknown';\n  if (bk.calendar_html_link) target.calendar_html_link = bk.calendar_html_link;\n}\nif (resp.results) resp.results[0].result = JSON.stringify(target);\nreturn [{ json: resp }];\n"
+      }
+    },
+    {
+      "id": "ff218003-64bb-4340-aa7e-49f5c2bca553",
+      "name": "Book: Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2900,
+        400
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "76f40454-7ecb-4620-b268-cdf5ea9a7f2e",
+      "name": "Webhook Manage Booking",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        1100
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ecomagentlab/manage-booking",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "5855d55e-fd9f-4906-9412-d432ed5c101b",
+      "name": "Manage Booking Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1100
+      ],
+      "parameters": {
+        "jsCode": "const ZONE = 'Europe/London';\nconst OPEN_HOUR = 9, CLOSE_HOUR = 18, STEP_MIN = 30, SLOT_MIN = 30;\n\nfunction parseInput(body) {\n  body = body || {};\n  const msg = body.message || {};\n  let tc = null;\n  if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) tc = msg.toolCalls[0];\n  else if (Array.isArray(msg.toolCallList) && msg.toolCallList.length) tc = msg.toolCallList[0];\n  else if (Array.isArray(body.toolCalls) && body.toolCalls.length) tc = body.toolCalls[0];\n  else if (Array.isArray(body.toolCallList) && body.toolCallList.length) tc = body.toolCallList[0];\n  let args = {}, toolCallId = null;\n  if (tc) {\n    toolCallId = tc.id || tc.toolCallId || null;\n    args = (tc.function && tc.function.arguments !== undefined) ? tc.function.arguments : (tc.arguments !== undefined ? tc.arguments : {});\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else if (body.toolCallId) {\n    toolCallId = body.toolCallId;\n    args = body.arguments || body;\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }\n  } else {\n    args = (body.body && typeof body.body === 'object') ? body.body : body;\n  }\n  const norm = {};\n  for (const k of Object.keys(args || {})) norm[k.trim().toLowerCase().replace(/[\\s-]+/g, '_')] = args[k];\n  return { args: norm, toolCallId };\n}\nconst s = (v) => (v === undefined || v === null) ? '' : String(v).trim();\nconst pick = (a, ...keys) => { for (const k of keys) { if (s(a[k])) return s(a[k]); } return ''; };\n\nfunction isBusinessDay(dt) { return dt.weekday >= 1 && dt.weekday <= 5; }\nfunction nextBusinessDay(dt) { let d = dt.plus({ days: 1 }).startOf('day'); while (!isBusinessDay(d)) d = d.plus({ days: 1 }); return d; }\nfunction parseDate(str) {\n  const t = s(str);\n  if (!t) return null;\n  let d = DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd/M/yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd MMMM yyyy', { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(t, 'd LLLL yyyy', { zone: ZONE });\n  return d.isValid ? d.startOf('day') : null;\n}\nfunction parseTime(str) {\n  let t = s(str).toLowerCase().replace(/\\./g, '').replace(/\\s+/g, ' ');\n  if (!t) return null;\n  t = t.replace(/(\\d)\\s*(am|pm)$/, '$1 $2');\n  const fmts = ['HH:mm', 'H:mm', 'h:mm a', 'h a', 'ha', 'h:mma', 'HH:mm:ss'];\n  for (const f of fmts) { const d = DateTime.fromFormat(t, f); if (d.isValid) return { hour: d.hour, minute: d.minute }; }\n  if (/^\\d{1,2}$/.test(t)) { const h = parseInt(t, 10); if (h >= 0 && h <= 23) return { hour: h, minute: 0 }; }\n  if (/^noon|midday$/.test(t)) return { hour: 12, minute: 0 };\n  return null;\n}\nfunction parseSlot(str) {\n  const t = s(str).replace(' ', 'T');\n  if (!t) return null;\n  let d = /(Z|[+-]\\d{2}:?\\d{2})$/i.test(t) ? DateTime.fromISO(t, { setZone: true }).setZone(ZONE) : DateTime.fromISO(t, { zone: ZONE });\n  if (!d.isValid) d = DateTime.fromFormat(s(str), 'd/M/yyyy HH:mm', { zone: ZONE });\n  return d.isValid ? d : null;\n}\nfunction combineDateTime(dateStr, timeStr, slotStr) {\n  if (dateStr && timeStr) {\n    const d = parseDate(dateStr), t = parseTime(timeStr);\n    if (d && t) return d.set({ hour: t.hour, minute: t.minute, second: 0, millisecond: 0 });\n    return null;\n  }\n  if (slotStr) return parseSlot(slotStr);\n  if (dateStr && /[T ]\\d{1,2}:\\d{2}/.test(dateStr)) return parseSlot(dateStr);\n  return null;\n}\nfunction spokenDay(dt) {\n  const today = DateTime.now().setZone(ZONE).startOf('day');\n  const diff = Math.round(dt.startOf('day').diff(today, 'days').days);\n  const base = dt.toFormat('cccc d LLLL');\n  if (diff === 0) return 'today, ' + base;\n  if (diff === 1) return 'tomorrow, ' + base;\n  return base;\n}\nfunction spokenTime(dt) { return dt.minute === 0 ? dt.toFormat('h a').toLowerCase() : dt.toFormat('h:mm a').toLowerCase(); }\nfunction joinSpoken(list) { if (list.length <= 1) return list.join(''); return list.slice(0, -1).join(', ') + ' or ' + list[list.length - 1]; }\nfunction spread(list, n) {\n  if (list.length <= n) return list.slice();\n  const out = [], step = (list.length - 1) / (n - 1);\n  for (let i = 0; i < n; i++) out.push(list[Math.round(i * step)]);\n  return [...new Set(out)];\n}\n\nconst CAL_BUSY = [];\nfunction loadCalendarBusy() {\n  for (const it of $input.all()) {\n    const ev = it.json || {};\n    if (!ev.id || ev.error || ev.status === 'cancelled' || ev.transparency === 'transparent') continue;\n    const st = ev.start || {}, en = ev.end || {};\n    let s0 = null, e0 = null;\n    if (st.dateTime) s0 = DateTime.fromISO(st.dateTime);\n    else if (st.date) s0 = DateTime.fromISO(st.date, { zone: ZONE });\n    if (en.dateTime) e0 = DateTime.fromISO(en.dateTime);\n    else if (en.date) e0 = DateTime.fromISO(en.date, { zone: ZONE });\n    if (!s0 || !s0.isValid) continue;\n    if (!e0 || !e0.isValid) e0 = s0.plus({ hours: 1 });\n    CAL_BUSY.push({ id: ev.id, a: s0.toMillis(), b: e0.toMillis() });\n  }\n}\nfunction isGoogleEventId(b) { return !!b && !!b.event_id && b.event_id !== b.booking_ref && !String(b.event_id).startsWith('EAL-'); }\n\nfunction loadStore() {\n  const sd = $getWorkflowStaticData('global');\n  if (!sd.store) sd.store = { version: 1, bookings: {}, log: [], sheet: null };\n  if (!sd.store.bookings) sd.store.bookings = {};\n  if (!sd.store.log) sd.store.log = [];\n  return sd.store;\n}\nfunction activeBookings(store) { return Object.values(store.bookings).filter(b => b.status !== 'cancelled'); }\nfunction isTaken(store, start, ignoreRef) {\n  const a1 = start.toMillis(), a2 = start.plus({ minutes: SLOT_MIN }).toMillis();\n  return activeBookings(store).some(b => {\n    if (ignoreRef && b.booking_ref === ignoreRef) return false;\n    const b1 = DateTime.fromISO(b.slot_start).toMillis(), b2 = DateTime.fromISO(b.slot_end).toMillis();\n    return a1 < b2 && b1 < a2;\n  }) || CAL_BUSY.some(ev => {\n    if (ignoreRef && store.bookings[ignoreRef] && store.bookings[ignoreRef].event_id === ev.id) return false;\n    return a1 < ev.b && ev.a < a2;\n  });\n}\nfunction freeSlotsOn(store, day, notBefore) {\n  const out = [];\n  if (!isBusinessDay(day)) return out;\n  for (let m = OPEN_HOUR * 60; m + SLOT_MIN <= CLOSE_HOUR * 60; m += STEP_MIN) {\n    const st = day.set({ hour: Math.floor(m / 60), minute: m % 60, second: 0, millisecond: 0 });\n    if (notBefore && st < notBefore) continue;\n    if (!isTaken(store, st)) out.push(st);\n  }\n  return out;\n}\nfunction nextFreeSlot(store, from) {\n  let day = from.startOf('day');\n  for (let i = 0; i < 21; i++) {\n    const f = freeSlotsOn(store, day, from.plus({ minutes: 30 }));\n    if (f.length) return f[0];\n    day = day.plus({ days: 1 });\n  }\n  return null;\n}\nfunction newRef(store) {\n  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';\n  for (let i = 0; i < 50; i++) {\n    let r = '';\n    for (let j = 0; j < 4; j++) r += chars[Math.floor(Math.random() * chars.length)];\n    const ref = 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + r;\n    if (!store.bookings[ref]) return ref;\n  }\n  return 'EAL-' + DateTime.now().setZone(ZONE).year + '-' + Date.now().toString(36).slice(-4).toUpperCase();\n}\nfunction spokenRef(ref) { return ref.split('').filter(c => c !== '-').join(' '); }\nfunction logEvent(store, ev) { store.log.push(Object.assign({ at: DateTime.now().setZone(ZONE).toISO() }, ev)); if (store.log.length > 500) store.log = store.log.slice(-500); }\nfunction respond(toolCallId, result) {\n  if (toolCallId) return { results: [{ toolCallId, result: JSON.stringify(result) }] };\n  return result;\n}\n\nconst { args, toolCallId } = parseInput($('Webhook Manage Booking').first().json.body);\nconst store = loadStore();\nloadCalendarBusy();\nconst now = DateTime.now().setZone(ZONE);\nconst action = pick(args, 'action', 'operation').toLowerCase();\nconst refIn = pick(args, 'booking_ref', 'booking_reference', 'reference', 'ref').toUpperCase().replace(/\\s+/g, '');\nconst emailIn = pick(args, 'caller_email', 'email').toLowerCase();\nconst newDateIn = pick(args, 'new_date', 'date');\nconst newTimeIn = pick(args, 'new_time', 'time');\nconst newSlotIn = pick(args, 'new_slot_start', 'new_slot', 'slot_start');\nconst out = (result) => [{ json: { response: respond(toolCallId, result), booked: false, send_email: false, send_wa: false, sheet_action: 'none' } }];\n\nif (!/^(reschedule|cancel)/.test(action)) return out({ ok: false, status: 'invalid_action', spoken: 'Would you like to reschedule or cancel your audit call?' });\nconst act = action.startsWith('reschedule') ? 'reschedule' : 'cancel';\n\nlet b = null;\nconst refNorm = refIn.replace(/[^A-Z0-9]/g, '');\nif (refIn) b = Object.values(store.bookings).find(x => x.booking_ref.replace(/[^A-Z0-9]/g, '') === refNorm) || null;\nif (!b && refNorm && !refNorm.startsWith('EAL')) b = Object.values(store.bookings).find(x => x.booking_ref.replace(/[^A-Z0-9]/g, '') === 'EAL' + refNorm || x.booking_ref.replace(/[^A-Z0-9]/g, '').endsWith(refNorm)) || null;\nif (!b && emailIn) {\n  const list = Object.values(store.bookings).filter(x => (x.caller_email || '').toLowerCase() === emailIn && x.status !== 'cancelled').sort((a, c) => c.created_at.localeCompare(a.created_at));\n  b = list[0] || null;\n}\nif (!b) return out({ ok: false, status: 'not_found', spoken: \"I couldn't find a booking with those details. Could you read me your booking reference, please? It starts with E A L.\" });\nif (b.status === 'cancelled') return out({ ok: false, status: 'already_cancelled', booking_ref: b.booking_ref, spoken: 'That booking, ' + spokenRef(b.booking_ref) + ', has already been cancelled.' });\n\nconst first = (b.caller_name || '').split(' ')[0] || 'there';\nif (act === 'cancel') {\n  b.status = 'cancelled'; b.updated_at = now.toISO(); b.cancelled_at = now.toISO();\n  logEvent(store, { action: 'cancelled', booking_ref: b.booking_ref });\n  const st = DateTime.fromISO(b.slot_start).setZone(ZONE);\n  return [{ json: {\n    response: respond(toolCallId, { ok: true, status: 'cancelled', booking_ref: b.booking_ref, spoken: 'Done. Your audit call ' + spokenRef(b.booking_ref) + ' for ' + spokenDay(st) + ' at ' + spokenTime(st) + ' UK time has been cancelled. Thank you for letting us know, ' + first + '.' }),\n    booked: false, cal_action: isGoogleEventId(b) ? 'delete' : 'none', cal_event_id: b.event_id || '',\n    send_wa: true, send_email: !!b.caller_email, email_to: b.caller_email,\n    wa_text: '❌ Ecom Agent Lab audit call cancelled\\n\\nRef: ' + b.booking_ref + '\\nName: ' + (b.caller_name || '-') + '\\nStore: ' + (b.store_url || '-') + '\\nPhone: ' + (b.caller_phone || '-') + '\\nEmail: ' + (b.caller_email || '-') + '\\nWas booked for: ' + st.toFormat('ccc d LLL yyyy, HH:mm') + ' UK',\n    email_subject: 'Your audit call is cancelled (' + b.booking_ref + ') - Ecom Agent Lab',\n    email_text: 'Hello ' + (b.caller_name || '') + ',\\n\\nYour free 15-minute audit call ' + b.booking_ref + ' for ' + st.toFormat('cccc d LLLL yyyy, HH:mm') + ' (UK time) has been cancelled.\\n\\nIf you would like to book a new time, just call us again.\\n\\nKind regards,\\nMajid\\nEcom Agent Lab\\nhttps://ecomagentlab.com',\n    sheet_action: 'update', sheet_row: { booking_ref: b.booking_ref, status: 'cancelled', slot_start: b.slot_local, slot_end: DateTime.fromISO(b.slot_end).setZone(ZONE).toFormat('yyyy-MM-dd HH:mm'), updated_at: now.toFormat('yyyy-MM-dd HH:mm') },\n  } }];\n}\n\nconst ns = combineDateTime(newDateIn, newTimeIn, newSlotIn);\nif (!ns) return out({ ok: false, status: 'missing_new_slot', booking_ref: b.booking_ref, spoken: 'What new day and time would you like to move your audit call to?' });\nif (ns < now) return out({ ok: false, status: 'slot_in_past', spoken: 'That time has already passed. What other time would suit you?' });\nconst inHours = isBusinessDay(ns) && ns.hour * 60 + ns.minute >= OPEN_HOUR * 60 && ns.hour * 60 + ns.minute + SLOT_MIN <= CLOSE_HOUR * 60 && ns.minute % STEP_MIN === 0;\nif (!inHours) {\n  const alt = nextFreeSlot(store, ns.startOf('day'));\n  return out({ ok: false, status: 'outside_working_hours', spoken: 'Audit calls are Monday to Friday between 9 AM and 6 PM UK time, on the hour or half hour. ' + (alt ? 'The next free slot is ' + spokenDay(alt) + ' at ' + spokenTime(alt) + '.' : '') });\n}\nif (isTaken(store, ns, b.booking_ref)) {\n  const alts = spread(freeSlotsOn(store, ns.startOf('day'), now.plus({ minutes: 30 })), 3);\n  return out({ ok: false, status: 'slot_taken', spoken: 'Sorry, ' + spokenTime(ns) + ' on ' + spokenDay(ns) + ' is not available. ' + (alts.length ? 'I have ' + joinSpoken(alts.map(spokenTime)) + ' free that day.' : '') });\n}\nconst old = DateTime.fromISO(b.slot_start).setZone(ZONE);\nconst ne = ns.plus({ minutes: SLOT_MIN });\nb.slot_start = ns.toISO(); b.slot_end = ne.toISO(); b.slot_local = ns.toFormat('yyyy-MM-dd HH:mm'); b.status = 'rescheduled'; b.updated_at = now.toISO();\nlogEvent(store, { action: 'rescheduled', booking_ref: b.booking_ref, from: old.toFormat('yyyy-MM-dd HH:mm'), to: b.slot_local });\nreturn [{ json: {\n  response: respond(toolCallId, { ok: true, status: 'rescheduled', booking_ref: b.booking_ref, confirmed_date: ns.toFormat('yyyy-MM-dd'), confirmed_time: ns.toFormat('HH:mm'), slot_start: ns.toISO(), spoken: 'All done, ' + first + '. Your audit call ' + spokenRef(b.booking_ref) + ' has been moved to ' + spokenDay(ns) + ' at ' + spokenTime(ns) + ' UK time.' }),\n  booked: false, cal_action: isGoogleEventId(b) ? 'update' : 'none', cal_event_id: b.event_id || '', cal_start: ns.toISO(), cal_end: ne.toISO(),\n  send_wa: true, send_email: !!b.caller_email, email_to: b.caller_email,\n  wa_text: '🔁 Ecom Agent Lab audit call rescheduled\\n\\nRef: ' + b.booking_ref + '\\nName: ' + (b.caller_name || '-') + '\\nStore: ' + (b.store_url || '-') + '\\nPhone: ' + (b.caller_phone || '-') + '\\nEmail: ' + (b.caller_email || '-') + '\\nFrom: ' + old.toFormat('ccc d LLL yyyy, HH:mm') + ' UK\\nTo: ' + ns.toFormat('ccc d LLL yyyy, HH:mm') + ' UK',\n  email_subject: 'Your audit call is rescheduled (' + b.booking_ref + ') - Ecom Agent Lab',\n  email_text: 'Hello ' + (b.caller_name || '') + ',\\n\\nYour free 15-minute audit call ' + b.booking_ref + ' has been moved from ' + old.toFormat('cccc d LLLL yyyy, HH:mm') + ' to ' + ns.toFormat('cccc d LLLL yyyy, HH:mm') + '-' + ne.toFormat('HH:mm') + ' (UK time).\\n\\nOn the call you will leave with a one-page plan of the 2-3 automations worth building first.\\n\\nKind regards,\\nMajid\\nEcom Agent Lab\\nhttps://ecomagentlab.com',\n  sheet_action: 'update', sheet_row: { booking_ref: b.booking_ref, status: 'rescheduled', slot_start: b.slot_local, slot_end: ne.toFormat('yyyy-MM-dd HH:mm'), updated_at: now.toFormat('yyyy-MM-dd HH:mm') },\n} }];\n"
+      }
+    },
+    {
+      "id": "70ae9063-e3d3-4907-a797-2b118a1bd63c",
+      "name": "Manage: Send Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        1100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "06fa2cdb-ccae-4d5a-b777-e8e00128015e",
+              "leftValue": "={{ $json.send_email }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2d819433-435e-47f9-9b72-5999ac73a7f8",
+      "name": "Manage: Email Caller",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        680,
+        1000
+      ],
+      "parameters": {
+        "fromEmail": "Ecom Agent Lab <you@yourdomain.com>",
+        "toEmail": "={{ $('Manage Booking Logic').first().json.email_to }}",
+        "subject": "={{ $('Manage Booking Logic').first().json.email_subject }}",
+        "emailFormat": "text",
+        "text": "={{ $('Manage Booking Logic').first().json.email_text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Hostinger SMTP — Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "2c97b63b-3619-462d-9def-7e93b51f44b5",
+      "name": "Manage: Send WhatsApp?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        1100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "46544a1b-5cfd-4067-a52e-0ad2565fabb3",
+              "leftValue": "={{ $('Manage Booking Logic').first().json.send_wa }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "45fd8ba2-6825-4cab-9282-b28c0a3f1d7d",
+      "name": "Manage: WhatsApp Owner Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        1000
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_EVOLUTION_API_URL/message/sendText/YOUR_INSTANCE",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ number: 'YOUR_WHATSAPP_NUMBER', text: $('Manage Booking Logic').first().json.wa_text }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Evolution PK - API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b9d13d61-e453-4414-a8c2-2a944e421390",
+      "name": "Manage: Log to Sheet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1340,
+        1100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ca7fca4f-4412-4439-af89-e6d5e5c3bccc",
+              "leftValue": "={{ $('Manage Booking Logic').first().json.sheet_action }}",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              },
+              "rightValue": "none"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e8d4e0dd-1c0f-4f6d-8137-16b8bd6a63b4",
+      "name": "Manage: Sheet Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        1000
+      ],
+      "parameters": {
+        "jsCode": "\nconst j = $('Manage Booking Logic').first().json;\nconst store = $getWorkflowStaticData('global').store || {};\nconst sheet = store.sheet || null;\nconst bk = j.booking_ref && store.bookings ? store.bookings[j.booking_ref] : null;\nconst jj = Object.assign({}, j);\nif (bk && jj.sheet_row) jj.sheet_row = Object.assign({}, jj.sheet_row, { event_id: bk.event_id || '' });\nreturn [{ json: Object.assign({}, jj, { sheet_id: sheet ? sheet.id : '', sheet_title: sheet ? sheet.title : 'Audit Calls', need_create: !sheet && j.sheet_action === 'append' }) }];\n"
+      }
+    },
+    {
+      "id": "c6a18a11-41b0-46b5-beb8-e77517cf9734",
+      "name": "Manage: Create Sheet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1780,
+        1000
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "dd2a17b3-576d-45d3-8c2d-1d7256277c4b",
+              "leftValue": "={{ $json.need_create }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4c5b36d3-f46c-444a-b82b-e46e1991b1a0",
+      "name": "Manage: Create Audit Calls Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2000,
+        880
+      ],
+      "parameters": {
+        "resource": "spreadsheet",
+        "operation": "create",
+        "title": "Ecom Agent Lab – Audit Calls (AI Voice Receptionist)",
+        "sheetsUi": {
+          "sheetValues": [
+            {
+              "title": "Audit Calls"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b542faa3-b24d-4354-a781-53ab0797ff44",
+      "name": "Manage: Save Sheet Id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        880
+      ],
+      "parameters": {
+        "jsCode": "\nconst r = $input.first().json;\nconst sd = $getWorkflowStaticData('global');\nif (!sd.store) sd.store = { version: 1, bookings: {}, log: [], sheet: null };\nconst j = $('Manage Booking Logic').first().json;\nif (!r.spreadsheetId) return [{ json: Object.assign({}, j, { sheet_id: '', sheet_title: 'Audit Calls' }) }];\nconst title = (r.sheets && r.sheets[0] && r.sheets[0].properties && r.sheets[0].properties.title) || 'Sheet1';\nsd.store.sheet = { id: r.spreadsheetId, title, url: r.spreadsheetUrl || ('https://docs.google.com/spreadsheets/d/' + r.spreadsheetId) };\nreturn [{ json: Object.assign({}, j, { sheet_id: r.spreadsheetId, sheet_title: title }) }];\n"
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "cc5fb056-7a4e-481b-976c-15ca84680d20",
+      "name": "Manage: Sheet Action?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2000,
+        1080
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "01c6bbb0-2d02-4222-891f-dca9e30f012f",
+              "leftValue": "={{ $json.sheet_action }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "rightValue": "append"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3fa43c34-df6e-48b7-8b0c-6e99eef8dcc9",
+      "name": "Manage: Append Job Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2440,
+        1000
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.sheet_id }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $json.sheet_title }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "cc9c767a-74c3-43f0-9e9b-63fe4a53a6ab",
+      "name": "Manage: Update Job Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2220,
+        1160
+      ],
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.sheet_id }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $json.sheet_title }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "booking_ref"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "01fb25c4-ae58-4261-a864-253a9981edfc",
+      "name": "Manage: Build Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        1100
+      ],
+      "parameters": {
+        "jsCode": "\nconst src = $('Manage Booking Logic').first().json;\nconst resp = JSON.parse(JSON.stringify(src.response));\nconst target = resp.results ? JSON.parse(resp.results[0].result) : resp;\nconst status = (nm) => { try { const x = $(nm).first().json; if (!x) return 'unknown'; if (x.error) return 'failed'; return null; } catch (e) { return 'not_run'; } };\nlet email = src.send_email ? 'unknown' : 'skipped';\nif (src.send_email) { const f = status('Manage: Email Caller'); if (f) email = f; else { const x = $('Manage: Email Caller').first().json; email = ((x.accepted && x.accepted.length) || x.messageId) ? 'sent' : 'unknown'; } }\nlet wa = 'skipped';\nif (src.send_wa) { const f = status('Manage: WhatsApp Owner Alert'); if (f) wa = f; else { const x = $('Manage: WhatsApp Owner Alert').first().json; wa = x.error ? 'failed' : 'sent'; } }\nlet sheetLog = 'skipped';\nif (src.sheet_action && src.sheet_action !== 'none') {\n  let ran = null; for (const nm of ['Manage: Append Job Row', 'Manage: Update Job Row']) { try { ran = $(nm).first().json; break; } catch (e) {} }\n  sheetLog = (ran === null || ran.error) ? 'failed' : 'logged';\n}\ntarget.notifications = { caller_email: email, owner_whatsapp: wa, job_log_sheet: sheetLog };\nconst st = $getWorkflowStaticData('global').store || {};\nif (st.sheet) target.job_log_sheet_url = st.sheet.url;\nconst mref = src.sheet_row && src.sheet_row.booking_ref;\nif (mref && st.bookings && st.bookings[mref]) {\n  const bk = st.bookings[mref];\n  target.event_id = bk.event_id; target.calendar_backend = bk.calendar_backend;\n  if (bk.calendar_status) target.google_calendar_event = bk.calendar_status;\n}\nif (resp.results) resp.results[0].result = JSON.stringify(target);\nreturn [{ json: resp }];\n"
+      }
+    },
+    {
+      "id": "3a782e20-7ce6-461f-84ec-ecd1c784922d",
+      "name": "Manage: Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2900,
+        1100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "2e35d912-90cc-4ad3-9899-e2ef4a0e4c38",
+      "name": "Book: Sheet Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        340
+      ],
+      "parameters": {
+        "jsCode": "\nconst j = $input.first().json;\nconst row = Object.assign({}, j.sheet_row || {});\nfor (const k of ['slot_start', 'slot_end']) if (row[k]) row[k] = \"'\" + row[k];\nconst out = { logged_at: row.logged_at || '', booking_ref: row.booking_ref || '', status: row.status || '', caller_name: row.caller_name || '', caller_phone: row.caller_phone ? \"'\" + row.caller_phone : '', caller_email: row.caller_email || '', store_url: row.store_url || '', bottleneck: row.bottleneck || '', slot_start: row.slot_start || '', slot_end: row.slot_end || '', updated_at: row.updated_at || '', event_id: row.event_id || '' };\nif (j.sheet_action !== 'append') {\n  // updates: only send the fields being changed so other columns stay intact\n  const upd = { booking_ref: out.booking_ref, status: out.status, updated_at: out.updated_at };\n  if (row.slot_start) upd.slot_start = out.slot_start;\n  if (row.slot_end) upd.slot_end = out.slot_end;\n  if (row.event_id) upd.event_id = out.event_id;\n  return [{ json: Object.assign(upd, { sheet_id: j.sheet_id, sheet_title: j.sheet_title, sheet_action: j.sheet_action }) }];\n}\nreturn [{ json: Object.assign(out, { sheet_id: j.sheet_id, sheet_title: j.sheet_title, sheet_action: j.sheet_action }) }];\n"
+      }
+    },
+    {
+      "id": "c755b839-f104-4c91-ae50-3914c353c243",
+      "name": "Book: Sheet Action 2?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        340
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "tf-c-Book",
+              "leftValue": "={{ $json.sheet_action }}",
+              "rightValue": "append",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "aec20960-e62b-4b69-b682-65906f27776c",
+      "name": "Manage: Sheet Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        1040
+      ],
+      "parameters": {
+        "jsCode": "\nconst j = $input.first().json;\nconst row = Object.assign({}, j.sheet_row || {});\nfor (const k of ['slot_start', 'slot_end']) if (row[k]) row[k] = \"'\" + row[k];\nconst out = { logged_at: row.logged_at || '', booking_ref: row.booking_ref || '', status: row.status || '', caller_name: row.caller_name || '', caller_phone: row.caller_phone ? \"'\" + row.caller_phone : '', caller_email: row.caller_email || '', store_url: row.store_url || '', bottleneck: row.bottleneck || '', slot_start: row.slot_start || '', slot_end: row.slot_end || '', updated_at: row.updated_at || '', event_id: row.event_id || '' };\nif (j.sheet_action !== 'append') {\n  // updates: only send the fields being changed so other columns stay intact\n  const upd = { booking_ref: out.booking_ref, status: out.status, updated_at: out.updated_at };\n  if (row.slot_start) upd.slot_start = out.slot_start;\n  if (row.slot_end) upd.slot_end = out.slot_end;\n  if (row.event_id) upd.event_id = out.event_id;\n  return [{ json: Object.assign(upd, { sheet_id: j.sheet_id, sheet_title: j.sheet_title, sheet_action: j.sheet_action }) }];\n}\nreturn [{ json: Object.assign(out, { sheet_id: j.sheet_id, sheet_title: j.sheet_title, sheet_action: j.sheet_action }) }];\n"
+      }
+    },
+    {
+      "id": "ec195295-4390-43e9-802b-34db12be290d",
+      "name": "Manage: Sheet Action 2?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        1040
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "tf-c-Manage",
+              "leftValue": "={{ $json.sheet_action }}",
+              "rightValue": "append",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0ab16646-f454-4e09-b3e8-32b7025c4be5",
+      "name": "Check: Prepare Calendar Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "const now = DateTime.now().setZone('Europe/London');\nreturn [{ json: Object.assign({}, $input.first().json, { cal_time_min: now.startOf('day').minus({ days: 1 }).toISO(), cal_time_max: now.startOf('day').plus({ days: 60 }).toISO() }) }];"
+      }
+    },
+    {
+      "id": "3aeb7163-c79b-46fa-8934-d75d5d359530",
+      "name": "Check: Get Calendar Events",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        240,
+        -120
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $json.cal_time_min }}",
+        "timeMax": "={{ $json.cal_time_max }}",
+        "options": {
+          "timeZone": {
+            "__rl": true,
+            "mode": "id",
+            "value": "Europe/London"
+          }
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "10ccc6fc-2771-40fe-823d-bf89fa24e8e4",
+      "name": "Book: Prepare Calendar Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100,
+        280
+      ],
+      "parameters": {
+        "jsCode": "const now = DateTime.now().setZone('Europe/London');\nreturn [{ json: Object.assign({}, $input.first().json, { cal_time_min: now.startOf('day').minus({ days: 1 }).toISO(), cal_time_max: now.startOf('day').plus({ days: 60 }).toISO() }) }];"
+      }
+    },
+    {
+      "id": "cc15cd72-9f96-4954-a0b7-2b2229294b31",
+      "name": "Book: Get Calendar Events",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        180,
+        280
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $json.cal_time_min }}",
+        "timeMax": "={{ $json.cal_time_max }}",
+        "options": {
+          "timeZone": {
+            "__rl": true,
+            "mode": "id",
+            "value": "Europe/London"
+          }
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b73f7969-1239-43fa-9285-9e35552f6127",
+      "name": "Book: Create Calendar Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        400,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a31318a8-27da-4bda-b367-626ec6edbca7",
+              "leftValue": "={{ $json.booked }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f1bae5d8-ff0f-4378-9cd1-9f85806be7f9",
+      "name": "Book: Create Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        520,
+        560
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "start": "={{ $('Prepare Booking').first().json.cal_start }}",
+        "end": "={{ $('Prepare Booking').first().json.cal_end }}",
+        "additionalFields": {
+          "summary": "={{ $('Prepare Booking').first().json.cal_summary }}",
+          "description": "={{ $('Prepare Booking').first().json.cal_description }}",
+          "location": "={{ $('Prepare Booking').first().json.cal_location }}",
+          "sendUpdates": "none"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "81d2690c-1b0b-4795-be9e-9ac70458b330",
+      "name": "Book: Save Calendar Event Id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        560
+      ],
+      "parameters": {
+        "jsCode": "const prep = $('Prepare Booking').first().json;\nconst ev = $input.first().json || {};\nconst sd = $getWorkflowStaticData('global');\nconst b = sd.store && sd.store.bookings ? sd.store.bookings[prep.booking_ref] : null;\nif (b) {\n  if (ev.id && !ev.error) { b.event_id = ev.id; b.calendar_backend = 'Google Calendar (primary)'; b.calendar_status = 'created'; b.calendar_html_link = ev.htmlLink || ''; }\n  else { b.calendar_status = 'create_failed'; b.calendar_backend = 'n8n booking store (Google Calendar create failed)'; }\n}\nreturn [{ json: prep }];"
+      }
+    },
+    {
+      "id": "ed0eb268-9f41-4f67-a244-e10302953dac",
+      "name": "Manage: Prepare Calendar Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        100,
+        980
+      ],
+      "parameters": {
+        "jsCode": "const now = DateTime.now().setZone('Europe/London');\nreturn [{ json: Object.assign({}, $input.first().json, { cal_time_min: now.startOf('day').minus({ days: 1 }).toISO(), cal_time_max: now.startOf('day').plus({ days: 60 }).toISO() }) }];"
+      }
+    },
+    {
+      "id": "f1464deb-fe81-4604-a0bc-ed7da0047a71",
+      "name": "Manage: Get Calendar Events",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        180,
+        980
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $json.cal_time_min }}",
+        "timeMax": "={{ $json.cal_time_max }}",
+        "options": {
+          "timeZone": {
+            "__rl": true,
+            "mode": "id",
+            "value": "Europe/London"
+          }
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "42e8276b-e57b-4226-94c1-d6d7d3fc5734",
+      "name": "Manage: Delete Calendar Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        400,
+        1220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "94ac5280-4782-4aa2-9b6e-18efa0c9f4af",
+              "leftValue": "={{ $json.cal_action }}",
+              "rightValue": "delete",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a4c76a76-7642-45ec-be3d-3dd4ab5dbadc",
+      "name": "Manage: Update Calendar Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        1300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3126f07a-7f27-4f0b-bca6-cc7482a29f79",
+              "leftValue": "={{ $json.cal_action }}",
+              "rightValue": "update",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4c676147-d28a-4079-b4fe-b8589db9d7f9",
+      "name": "Manage: Delete Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        1160
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "delete",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "eventId": "={{ $('Manage Booking Logic').first().json.cal_event_id }}",
+        "options": {
+          "sendUpdates": "none"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b26d2065-ced0-4aa5-940b-ff3ba50b21d4",
+      "name": "Manage: Update Calendar Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        680,
+        1260
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "update",
+        "calendar": {
+          "__rl": true,
+          "mode": "list",
+          "value": "primary"
+        },
+        "eventId": "={{ $('Manage Booking Logic').first().json.cal_event_id }}",
+        "updateFields": {
+          "start": "={{ $('Manage Booking Logic').first().json.cal_start }}",
+          "end": "={{ $('Manage Booking Logic').first().json.cal_end }}",
+          "sendUpdates": "none"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Calendar Ecom Agent Lab"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "547467ee-8c42-4657-811b-51682e81801d",
+      "name": "Manage: Save Calendar Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        1200
+      ],
+      "parameters": {
+        "jsCode": "const src = $('Manage Booking Logic').first().json;\nconst ev = $input.first().json || {};\nconst sd = $getWorkflowStaticData('global');\nconst ref = src.sheet_row && src.sheet_row.booking_ref;\nconst b = ref && sd.store && sd.store.bookings ? sd.store.bookings[ref] : null;\nif (b && src.cal_action && src.cal_action !== 'none') {\n  const failed = !!ev.error;\n  if (src.cal_action === 'delete') b.calendar_status = failed ? 'delete_failed' : 'deleted';\n  else b.calendar_status = failed ? 'update_failed' : 'updated';\n}\nreturn [{ json: src }];"
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Check Availability": {
+      "main": [
+        [
+          {
+            "node": "Check: Prepare Calendar Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Availability Logic": {
+      "main": [
+        [
+          {
+            "node": "Respond Availability",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Book Audit": {
+      "main": [
+        [
+          {
+            "node": "Book: Prepare Calendar Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Booking": {
+      "main": [
+        [
+          {
+            "node": "Book: Create Calendar Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Send Email?": {
+      "main": [
+        [
+          {
+            "node": "Book: Email Caller",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Send WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Email Caller": {
+      "main": [
+        [
+          {
+            "node": "Book: Send WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Send WhatsApp?": {
+      "main": [
+        [
+          {
+            "node": "Book: WhatsApp Owner Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Log to Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: WhatsApp Owner Alert": {
+      "main": [
+        [
+          {
+            "node": "Book: Log to Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Log to Sheet?": {
+      "main": [
+        [
+          {
+            "node": "Book: Sheet Route",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Sheet Route": {
+      "main": [
+        [
+          {
+            "node": "Book: Create Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Create Sheet?": {
+      "main": [
+        [
+          {
+            "node": "Book: Create Audit Calls Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Sheet Action?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Create Audit Calls Sheet": {
+      "main": [
+        [
+          {
+            "node": "Book: Save Sheet Id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Save Sheet Id": {
+      "main": [
+        [
+          {
+            "node": "Book: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Sheet Action?": {
+      "main": [
+        [
+          {
+            "node": "Book: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Append Job Row": {
+      "main": [
+        [
+          {
+            "node": "Book: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Update Job Row": {
+      "main": [
+        [
+          {
+            "node": "Book: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Build Response": {
+      "main": [
+        [
+          {
+            "node": "Book: Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Manage Booking": {
+      "main": [
+        [
+          {
+            "node": "Manage: Prepare Calendar Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage Booking Logic": {
+      "main": [
+        [
+          {
+            "node": "Manage: Delete Calendar Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Send Email?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Email Caller",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Send WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Email Caller": {
+      "main": [
+        [
+          {
+            "node": "Manage: Send WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Send WhatsApp?": {
+      "main": [
+        [
+          {
+            "node": "Manage: WhatsApp Owner Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Log to Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: WhatsApp Owner Alert": {
+      "main": [
+        [
+          {
+            "node": "Manage: Log to Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Log to Sheet?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Sheet Route",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Sheet Route": {
+      "main": [
+        [
+          {
+            "node": "Manage: Create Sheet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Create Sheet?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Create Audit Calls Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Sheet Action?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Create Audit Calls Sheet": {
+      "main": [
+        [
+          {
+            "node": "Manage: Save Sheet Id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Save Sheet Id": {
+      "main": [
+        [
+          {
+            "node": "Manage: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Sheet Action?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Sheet Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Append Job Row": {
+      "main": [
+        [
+          {
+            "node": "Manage: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Update Job Row": {
+      "main": [
+        [
+          {
+            "node": "Manage: Build Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Build Response": {
+      "main": [
+        [
+          {
+            "node": "Manage: Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Sheet Row": {
+      "main": [
+        [
+          {
+            "node": "Book: Sheet Action 2?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Sheet Action 2?": {
+      "main": [
+        [
+          {
+            "node": "Book: Append Job Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Update Job Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Sheet Row": {
+      "main": [
+        [
+          {
+            "node": "Manage: Sheet Action 2?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Sheet Action 2?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Append Job Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Update Job Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check: Prepare Calendar Window": {
+      "main": [
+        [
+          {
+            "node": "Check: Get Calendar Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check: Get Calendar Events": {
+      "main": [
+        [
+          {
+            "node": "Check Availability Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Prepare Calendar Window": {
+      "main": [
+        [
+          {
+            "node": "Book: Get Calendar Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Get Calendar Events": {
+      "main": [
+        [
+          {
+            "node": "Prepare Booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Create Calendar Event?": {
+      "main": [
+        [
+          {
+            "node": "Book: Create Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Book: Send Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Create Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Book: Save Calendar Event Id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Book: Save Calendar Event Id": {
+      "main": [
+        [
+          {
+            "node": "Book: Send Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Prepare Calendar Window": {
+      "main": [
+        [
+          {
+            "node": "Manage: Get Calendar Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Get Calendar Events": {
+      "main": [
+        [
+          {
+            "node": "Manage Booking Logic",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Delete Calendar Event?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Delete Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Update Calendar Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Delete Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Manage: Save Calendar Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Update Calendar Event?": {
+      "main": [
+        [
+          {
+            "node": "Manage: Update Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manage: Send Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Update Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Manage: Save Calendar Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage: Save Calendar Result": {
+      "main": [
+        [
+          {
+            "node": "Manage: Send Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/London"
+  },
+  "active": false
+}
